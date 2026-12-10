@@ -719,7 +719,7 @@ impl HostPipeline {
         // On AMD, place every stage's user-data root constants ahead of all
         // root views so hot per-draw constants stay in the first user-data
         // SGPRs instead of spilling behind another stage's descriptors.
-        let user_data = if constants_first(is_amd) {
+        let user_data = if constants_first(is_amd) && !emulate_mesh {
             let wanted = stages
                 .iter()
                 .map(|&(shader, visibility, quad)| Some((translation(shader, quad)?.host.user_data_dwords(), visibility)))
@@ -844,13 +844,13 @@ impl HostPipeline {
                 });
             }
             bound.push(stage);
-        }
-        if is_amd {
-            note_root_cost(&params);
-            if emulate_mesh && bound.len() == 1 {
+            if emulate_mesh && k == 0 {
                 cs_params = std::mem::take(&mut params);
                 cs_samplers = std::mem::take(&mut samplers);
             }
+        }
+        if is_amd {
+            note_root_cost(&params);
         }
         let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
         let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
