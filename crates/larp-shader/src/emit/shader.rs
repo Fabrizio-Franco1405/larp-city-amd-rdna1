@@ -175,6 +175,10 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// Root UAVs for RDNA 1 compute-emulated mesh shaders (`ROOT_CBV_SPACE`).
+pub const SLOT_MESH_VERTS: u8 = 249;
+pub const SLOT_MESH_PRIMS: u8 = 250;
+pub const SLOT_MESH_ARGS: u8 = 251;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
@@ -1009,7 +1013,8 @@ impl Shader {
             self.m.named_md("dx.resources", vec![r]);
         }
 
-        let graphics = self.threads.is_none() || self.mesh.is_some();
+        let emulate_mesh = self.mesh.is_some() && super::lower::host_emulate_mesh();
+        let graphics = self.threads.is_none() || (self.mesh.is_some() && !emulate_mesh);
         if graphics {
             // shortcut: every output is declared to depend on every input; the
             // exact sets need a dependence pass. Drivers read this state.
@@ -1022,7 +1027,7 @@ impl Shader {
             let (ni, no) = (scalars(&self.inputs), scalars(&self.outputs));
             let mut view = vec![ni, no];
             // Mesh shaders have no inputs: then the primitive outputs' count.
-            if self.mesh.is_some() {
+            if self.mesh.is_some() && !emulate_mesh {
                 view.push(scalars(&self.prims));
             }
             for _ in 0..ni {
@@ -1082,7 +1087,7 @@ impl Shader {
             match self.mesh {
                 // Mesh state (tag 9): threads, maximum vertices and
                 // primitives, topology, payload bytes.
-                Some(mesh) => {
+                Some(mesh) if !emulate_mesh => {
                     props.push(i32c(&mut self, 9));
                     let state = [
                         mesh.max_vertices,
@@ -1095,7 +1100,7 @@ impl Shader {
                     node.extend(state);
                     props.push(self.m.md_node(node));
                 }
-                None => {
+                _ => {
                     props.push(i32c(&mut self, 4));
                     props.push(t);
                 }
@@ -1124,7 +1129,7 @@ impl Shader {
         self.m.named_md("dx.valver", vec![version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
         let (name, kind) = match (self.threads, self.pixel) {
-            _ if self.mesh.is_some() => ("ms", 13u32),
+            _ if self.mesh.is_some() && !emulate_mesh => ("ms", 13u32),
             _ if self.geometry.is_some() => ("gs", 2),
             (Some(_), _) => ("cs", 5u32),
             (None, true) => ("ps", 0),
@@ -1186,8 +1191,9 @@ impl Shader {
             features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
-        let isg1 = container::signature(&self.inputs, true);
-        let osg1 = container::signature(&self.outputs, false);
+        let (sig_in, sig_out, sig_prim) = if emulate_mesh { (&[][..], &[][..], &[][..]) } else { (&self.inputs[..], &self.outputs[..], &self.prims[..]) };
+        let isg1 = container::signature(sig_in, true);
+        let osg1 = container::signature(sig_out, false);
         let flag = if self.pixel {
             self.outputs.iter().any(|o| (17..=19).contains(&o.kind))
         } else {
@@ -1196,10 +1202,10 @@ impl Shader {
         let psv0 = container::psv(&Psv {
             stage: kind as u8,
             flag: flag && self.threads.is_none(),
-            inputs: &self.inputs,
-            outputs: &self.outputs,
-            prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            inputs: sig_in,
+            outputs: sig_out,
+            prims: sig_prim,
+            mesh: if emulate_mesh { None } else { self.mesh.map(|m| (m, self.lds_dwords * 4)) },
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
@@ -1209,7 +1215,7 @@ impl Shader {
         let psg1 = container::signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
-        if self.mesh.is_some() {
+        if self.mesh.is_some() && !emulate_mesh {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);

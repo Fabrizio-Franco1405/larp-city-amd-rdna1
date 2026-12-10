@@ -123,10 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_emulate_mesh, host_float_bits, host_nvidia, host_uses_wave32, set_host_emulate_mesh, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MESH_ARGS, SLOT_MESH_PRIMS, SLOT_MESH_VERTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -356,6 +356,101 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
 /// whose bit of the [`USER_QUAD_MASK`] dword is clear and writes no target.
+/// Emits a `vs_6_6` DXIL passthrough vertex shader for RDNA 1 compute-emulated
+/// mesh pipelines, matching the pixel shader's `ISG1` signature and reading
+/// vertex attributes from `t<SLOT_MESH_VERTS>` (`ROOT_CBV_SPACE`, 256 B/vertex).
+pub fn mesh_passthrough_vs(ps_dxil: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    let mut outputs = match ps_dxil {
+        Some(bytes) if !bytes.is_empty() => {
+            let c = Container::parse(bytes)?;
+            let mut ins = match c.part(FourCC::ISG1) {
+                Some(part) => signature(part.data)?,
+                None => Vec::new(),
+            };
+            // Keep only vertex-stage outputs (drop PS-only system values).
+            ins.retain(|e| !matches!(e.kind, 10 | 12 | 13 | 28));
+            ins
+        }
+        _ => Vec::new(),
+    };
+    if !outputs.iter().any(|e| e.kind == 3) {
+        outputs.insert(
+            0,
+            container::SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+        );
+    }
+    for e in &mut outputs {
+        e.usage = (1u8 << e.cols) - 1;
+        e.interp = if e.kind == 3 { 4 } else if e.comp == 9 { 2 } else { 1 };
+    }
+    let mut s = shader::Shader::new(false);
+    s.inputs = vec![container::SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    }];
+    s.outputs = outputs.clone();
+    let b = s.entry;
+    let h = s.root_srv_handle(SLOT_MESH_VERTS);
+    let zero = s.m.i32(0);
+    let col0 = s.m.i8(0);
+    let undef = s.m.undef(s.t.i32);
+    let i32t = s.t.i32;
+    let void = s.t.void;
+    let res_ret = s.t.res_ret;
+    let vid_raw = s.op(b, "loadInput.i32", bitcode::Attr::ReadNone, i32t, 4, &[zero, zero, col0, undef]);
+    let v_mask = s.m.i32(0x3_FFFF);
+    let vid = s.m.bin(b, bitcode::Bin::And, vid_raw, v_mask);
+    let k8 = s.m.i32(8);
+    let v_off = s.m.bin(b, bitcode::Bin::Shl, vid, k8);
+    let mask_all = s.m.i8(15);
+    let align = s.m.i32(4);
+    for (id, e) in outputs.iter().enumerate() {
+        let row = e.row.unwrap_or(id as u32);
+        let a_off = s.m.i32(row * 16);
+        let byte_off = s.m.bin(b, bitcode::Bin::Add, v_off, a_off);
+        let loaded = s.op(
+            b,
+            "rawBufferLoad.f32",
+            bitcode::Attr::ReadOnly,
+            res_ret,
+            139,
+            &[h, byte_off, undef, mask_all, align],
+        );
+        let id_v = s.m.i32(id as u32);
+        for c_idx in 0..e.cols {
+            let fval = s.m.extract(b, loaded, u32::from(e.col + c_idx));
+            let col_v = s.m.i8(c_idx);
+            if e.comp == 9 {
+                s.op(b, "storeOutput.f32", bitcode::Attr::NoUnwind, void, 5, &[id_v, zero, col_v, fval]);
+            } else {
+                let ival = s.m.cast(b, bitcode::Cast::Bitcast, fval, i32t);
+                s.op(b, "storeOutput.i32", bitcode::Attr::NoUnwind, void, 5, &[id_v, zero, col_v, ival]);
+            }
+        }
+    }
+    s.m.terminate(b, bitcode::Term::Ret);
+    Ok(s.finish())
+}
+
 pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(first)?;
     let outputs = match c.part(FourCC::OSG1) {

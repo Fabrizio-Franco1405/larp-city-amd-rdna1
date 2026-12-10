@@ -3721,6 +3721,23 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if stage.shader.stage == "mesh"
+                    && (slot == larp_shader::emit::SLOT_MESH_VERTS
+                        || slot == larp_shader::emit::SLOT_MESH_PRIMS
+                        || slot == larp_shader::emit::SLOT_MESH_ARGS)
+                {
+                    let Some((verts, prims, args, _)) = Self::mesh_emul_buffers() else { return false };
+                    let buf = if slot == larp_shader::emit::SLOT_MESH_VERTS {
+                        verts
+                    } else if slot == larp_shader::emit::SLOT_MESH_PRIMS {
+                        prims
+                    } else {
+                        args
+                    };
+                    let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -5246,6 +5263,46 @@ impl State {
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
+    fn mesh_emul_buffers() -> Option<&'static (ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)> {
+        static BUFS: std::sync::OnceLock<Option<(ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)>> = std::sync::OnceLock::new();
+        BUFS.get_or_init(|| {
+            let host = crate::host::host()?;
+            let verts = host.uav_buffer(crate::hostmem::Pool::Bind, 64 << 20)?;
+            let prims = host.uav_buffer(crate::hostmem::Pool::Bind, 16 << 20)?;
+            let args = host.uav_buffer(crate::hostmem::Pool::Bind, 256)?;
+            let mut args_init: Option<ID3D12Resource> = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut args_init,
+                ).ok()?;
+                let init_res = args_init?;
+                let mut ptr = std::ptr::null_mut();
+                init_res.Map(0, None, Some(&mut ptr)).ok()?;
+                let words: [u32; 5] = [0, 1, 0, 0, 0];
+                std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), 5);
+                init_res.Unmap(0, None);
+                Some((verts, prims, args, init_res))
+            }
+        })
+        .as_ref()
+    }
+
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         if self.masked_out() {
             return;
@@ -5261,6 +5318,70 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(em) = &p.emulated_mesh
+        {
+            let ran = if let Some((verts, prims, args, args_init)) = Self::mesh_emul_buffers()
+                && let Some(draw_sig) = host_signature(1, 20)
+                && { std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); ok }
+            {
+                let groups = x.min(128);
+                unsafe {
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.list.CopyBufferRegion(args, 0, args_init, 0, 20);
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(verts, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(prims, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    ]);
+                    list.list.Dispatch(groups, 1, 1);
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(verts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        crate::host::transition(prims, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
+                        crate::host::transition(args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    ]);
+                }
+                let p = self.quad_pipeline(p);
+                let ok = if self.bind(list, p, false) {
+                    self.targets_used(list);
+                    let verts_gpu = unsafe { verts.GetGPUVirtualAddress() };
+                    let prims_gpu = unsafe { prims.GetGPUVirtualAddress() };
+                    let ibv = D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: prims_gpu,
+                        SizeInBytes: 16 << 20,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    };
+                    unsafe {
+                        if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); }
+                        list.list.IASetIndexBuffer(Some(&ibv));
+                        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                        list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0);
+                    }
+                    self.input_index = None;
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                };
+                unsafe {
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(verts, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        crate::host::transition(prims, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COMMON),
+                        crate::host::transition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+                    ]);
+                }
+                ok
+            } else {
+                false
+            };
+            self.queried(list, ran);
+            if !ran {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -7077,8 +7198,9 @@ impl State {
             },
             None => None,
         };
+        let sig_kind = if kind == MESH && p.emulated_mesh.is_some() { DISPATCH } else { kind };
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
+            .then(|| host_signature(sig_kind, stride))
             .flatten()
         else {
             why("no host signature");
@@ -7147,6 +7269,66 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        if kind == MESH
+            && let Some(em) = &p.emulated_mesh
+        {
+            let Some((verts, prims, args, args_init)) = Self::mesh_emul_buffers() else {
+                return false;
+            };
+            let Some(draw_sig) = host_signature(1, 20) else {
+                return false;
+            };
+            std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let cs_ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); if !cs_ok {
+                return false;
+            }
+            unsafe {
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.list.CopyBufferRegion(args, 0, args_init, 0, 20);
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    crate::host::transition(verts, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    crate::host::transition(prims, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+                list.list.ExecuteIndirect(&signature, 1, &bounded, at, None, 0);
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(verts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    crate::host::transition(prims, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
+                    crate::host::transition(args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                ]);
+            }
+            let p = self.quad_pipeline(p);
+            let ok = if self.bind(list, p, false) {
+                self.targets_used(list);
+                let verts_gpu = unsafe { verts.GetGPUVirtualAddress() };
+                let prims_gpu = unsafe { prims.GetGPUVirtualAddress() };
+                let ibv = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: prims_gpu,
+                    SizeInBytes: 16 << 20,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                };
+                unsafe {
+                    if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); }
+                    list.list.IASetIndexBuffer(Some(&ibv));
+                    list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0);
+                }
+                self.input_index = None;
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            };
+            unsafe {
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(verts, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                    crate::host::transition(prims, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COMMON),
+                    crate::host::transition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+            }
+            return ok;
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),

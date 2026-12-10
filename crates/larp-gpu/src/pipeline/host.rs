@@ -552,11 +552,17 @@ impl Stage {
     }
 }
 
+pub(crate) struct EmulatedMesh {
+    pub(crate) cs_pipeline: Box<HostPipeline>,
+    pub(crate) vs_verts_param: u32,
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    pub(crate) emulated_mesh: Option<EmulatedMesh>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -677,7 +683,7 @@ impl HostPipeline {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
+                (Some(ms), _) => (ms, if host()?.mesh_shaders() { D3D12_SHADER_VISIBILITY_MESH } else { D3D12_SHADER_VISIBILITY_ALL }, false),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
@@ -686,9 +692,7 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
+        let emulate_mesh = mesh.is_some() && !host()?.mesh_shaders();
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
@@ -703,6 +707,8 @@ impl HostPipeline {
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        let mut cs_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        let mut cs_samplers = Vec::new();
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
@@ -773,7 +779,7 @@ impl HostPipeline {
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
+                            || crate::rt::is_positions_slot(slot) || slot == larp_shader::emit::SLOT_MESH_VERTS || slot == larp_shader::emit::SLOT_MESH_PRIMS || slot == larp_shader::emit::SLOT_MESH_ARGS)
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
@@ -841,6 +847,10 @@ impl HostPipeline {
         }
         if is_amd {
             note_root_cost(&params);
+            if emulate_mesh && bound.len() == 1 {
+                cs_params = std::mem::take(&mut params);
+                cs_samplers = std::mem::take(&mut samplers);
+            }
         }
         let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
         let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
@@ -848,7 +858,7 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
+        let (root, mut root_blob) = match if emulate_mesh { root_signature(&host.device, &cs_params, &cs_samplers, true, D3D12_ROOT_SIGNATURE_FLAG_NONE) } else { root_signature(&host.device, &params, &samplers, compute.is_some(), deny) } {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -902,6 +912,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                emulated_mesh: None,
                 pso,
                 root,
                 stages: bound,
@@ -938,6 +949,116 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        if emulate_mesh {
+            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: code(0),
+                ..Default::default()
+            };
+            let cs_pso: ID3D12PipelineState = match unsafe { host.device.CreateComputePipelineState(&cs_desc) } {
+                Ok(pso) => pso,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "emulated mesh CS pipeline: refused");
+                    host.log_messages();
+                    return None;
+                }
+            };
+            let ps_code = code(1);
+            let ps_slice = if ps_code.pShaderBytecode.is_null() {
+                None
+            } else {
+                Some(unsafe { std::slice::from_raw_parts(ps_code.pShaderBytecode.cast::<u8>(), ps_code.BytecodeLength) })
+            };
+            let vs_bytes = match larp_shader::emit::mesh_passthrough_vs(ps_slice) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "emulated mesh passthrough VS: emit failed");
+                    return None;
+                }
+            };
+            let mut gfx_params = params.clone();
+            gfx_params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(larp_shader::emit::SLOT_MESH_VERTS),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            });
+            let (gfx_root, _) = match root_signature(&host.device, &gfx_params, &samplers, false, D3D12_ROOT_SIGNATURE_FLAG_NONE) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "emulated mesh gfx root signature: refused");
+                    return None;
+                }
+            };
+            let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
+                VS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs_bytes.as_ptr().cast(),
+                    BytecodeLength: vs_bytes.len(),
+                },
+                PS: code(1),
+                BlendState: host_blend(&g.blend, &g.targets),
+                SampleMask: sample_mask,
+                RasterizerState: g.rasterizer,
+                DepthStencilState: g.depth,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: g.targets.NumRenderTargets,
+                RTVFormats: g.targets.RTFormats,
+                DSVFormat: g.depth_format,
+                SampleDesc: g.samples,
+                ..Default::default()
+            };
+            let gfx_pso: ID3D12PipelineState = match unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) } {
+                Ok(pso) => pso,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "emulated mesh gfx pipeline: refused");
+                    host.log_messages();
+                    return None;
+                }
+            };
+            let cs_stage = bound.remove(0);
+            return Some(HostPipeline {
+                compute: false,
+                mesh: true,
+                emulated_mesh: Some(EmulatedMesh {
+                    cs_pipeline: Box::new(HostPipeline {
+                        compute: true,
+                        mesh: false,
+                        emulated_mesh: None,
+                        pso: cs_pso,
+                        root,
+                        stages: vec![cs_stage],
+                        name: format!("{shaders:?} [mesh-cs]"),
+                        slots: 0,
+                        inputs: Vec::new(),
+                        rects: false,
+                        state: String::new(),
+                        samples: 1,
+                        sample_mask: u32::MAX,
+                        quad_stage: false,
+                        card_name: std::sync::OnceLock::new(),
+                    }),
+                    vs_verts_param: (gfx_params.len() - 1) as u32,
+                }),
+                pso: gfx_pso,
+                root: gfx_root,
+                stages: bound,
+                name: format!("{shaders:?}"),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: false,
+                state: String::new(),
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
+                quad_stage: quad_stage.is_some(),
+                card_name: std::sync::OnceLock::new(),
+            });
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -959,6 +1080,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                emulated_mesh: None,
                 pso,
                 root,
                 stages: bound,
@@ -1086,6 +1208,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            emulated_mesh: None,
             pso,
             root,
             stages: bound,

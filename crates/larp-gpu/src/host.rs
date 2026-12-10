@@ -3233,6 +3233,15 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let has_mesh = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_ok()
+            && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        if !has_mesh {
+            tracing::info!("host device: no hardware mesh shaders; enabling RDNA 1 compute-shader mesh emulation");
+            larp_shader::emit::set_host_emulate_mesh(true);
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
