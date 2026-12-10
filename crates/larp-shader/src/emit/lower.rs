@@ -14905,6 +14905,7 @@ impl<'a> Lower<'a> {
                 x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
+            let el_col = el.col;
             el.usage |= 1 << col;
             if mesh && host_emulate_mesh() {
                 let out_row = el.row.unwrap_or(id as u32);
@@ -14925,7 +14926,7 @@ impl<'a> Lower<'a> {
                     let c_g = self.cur;
                     let k8 = self.s.m.i32(8);
                     let v_off = self.s.m.bin(c_g, Bin::Shl, v_idx, k8);
-                    let a_off = self.s.m.i32(out_row * 16 + u32::from(col) * 4);
+                    let a_off = self.s.m.i32(out_row * 16 + u32::from(el_col + col) * 4);
                     let byte_off = self.s.m.bin(c_g, Bin::Add, v_off, a_off);
                     let undef = self.s.m.undef(i32t);
                     let mask = self.s.m.i8(1);

@@ -5321,6 +5321,7 @@ impl State {
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && let Some(em) = &p.emulated_mesh
         {
+            if std::env::var_os("LARP_SKIP_ALL_MESH").is_some_and(|v| v == "1") { return; }
             let ran = if let Some((verts, prims, args, args_init)) = Self::mesh_emul_buffers()
                 && let Some(draw_sig) = host_signature(1, 20)
                 && { std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); ok }
@@ -5354,11 +5355,12 @@ impl State {
                         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                     };
                     unsafe {
-                        if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); }
+                        if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); self.sent.forget(false, em_gfx.vs_verts_param); }
                         list.list.IASetIndexBuffer(Some(&ibv));
                         list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-                        list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0);
+                        if !std::env::var_os("LARP_MESH_CS_ONLY").is_some_and(|v| v == "1") { list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0); }
                     }
+                    if self.topology_set { emit_topology(list, self.topology); }
                     self.input_index = None;
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -7272,6 +7274,7 @@ impl State {
         if kind == MESH
             && let Some(em) = &p.emulated_mesh
         {
+            if std::env::var_os("LARP_SKIP_INDIRECT_MESH").is_some_and(|v| v == "1") { return false; }
             let Some((verts, prims, args, args_init)) = Self::mesh_emul_buffers() else {
                 return false;
             };
@@ -7309,11 +7312,12 @@ impl State {
                     Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                 };
                 unsafe {
-                    if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); }
+                    if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); self.sent.forget(false, em_gfx.vs_verts_param); }
                     list.list.IASetIndexBuffer(Some(&ibv));
                     list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-                    list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0);
+                    if !std::env::var_os("LARP_MESH_CS_ONLY").is_some_and(|v| v == "1") { list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0); }
                 }
+                if self.topology_set { emit_topology(list, self.topology); }
                 self.input_index = None;
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 true
