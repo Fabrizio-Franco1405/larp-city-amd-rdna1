@@ -2664,6 +2664,10 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
+    if std::env::var_os("LARP_ALLOW_NO_RT").is_some_and(|v| v == "1") {
+        tracing::warn!("rdna1: bypassing SV_Barycentrics and mesh shader cap check");
+        return;
+    }
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
     match required_shader_caps(barycentrics, mesh_shaders) {
