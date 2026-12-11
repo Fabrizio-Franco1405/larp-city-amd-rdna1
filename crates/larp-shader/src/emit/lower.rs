@@ -6660,7 +6660,7 @@ impl<'a> Lower<'a> {
             let i32t = self.s.t.i32;
             let z = self.s.m.i32(0);
             let gid = self.s.op(self.cur, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
-            let max_g = self.s.m.i32(64);
+            let max_g = self.s.m.i32(1024);
             let ok_g = self.s.m.cmp(self.cur, pred::IULT, gid, max_g);
             let (cont, exit) = (self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(self.cur, Term::CondBr(ok_g, cont, exit));
@@ -15027,7 +15027,7 @@ impl<'a> Lower<'a> {
             let t_bit = self.s.m.bool(true);
             let not_culled = self.s.m.bin(c, Bin::Xor, culled, t_bit);
             let gid_chk = self.s.op(c, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
-            let max_g = self.s.m.i32(128);
+            let max_g = self.s.m.i32(1024);
             let gid_ok = self.s.m.cmp(c, pred::IULT, gid_chk, max_g);
             let can_emit = self.s.m.bin(c, Bin::And, not_culled, gid_ok);
             let at_emit = self.begin_guarded(Some(can_emit));

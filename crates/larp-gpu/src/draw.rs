@@ -5326,7 +5326,7 @@ impl State {
                 && let Some(draw_sig) = host_signature(1, 20)
                 && { std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); ok }
             {
-                let groups = x.min(128);
+                let groups = x.min(1024);
                 unsafe {
                     list.list.ResourceBarrier(&[
                         crate::host::transition(args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -7295,7 +7295,7 @@ impl State {
                     crate::host::transition(verts, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     crate::host::transition(prims, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 ]);
-                list.list.ExecuteIndirect(&signature, 1, &bounded, at, None, 0);
+                list.list.ExecuteIndirect(&signature, max, &bounded, at, counter.as_ref().map(|(s, _)| &s.buffer), counter.as_ref().map_or(0, |(s, at)| s.offset(*at)));
                 list.list.ResourceBarrier(&[
                     crate::host::transition(verts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     crate::host::transition(prims, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
