@@ -4481,6 +4481,69 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on(role)
+            && self.ambient(list, p, role)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+    }
+
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
+        if role == Role::Miss {
+            return false;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else { return false };
+        let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten() else {
+            return false;
+        };
+        let slot_handle = |slot: u8, offset: u32| -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+            let st = self.table_slots[1].get(usize::from(slot))?;
+            let built: &Built = match st.described {
+                Described::Transient(_) => &st.built,
+                Described::Persistent(i) => self.persistent.get(&i)?,
+                Described::None => return None,
+            };
+            let word = *built.words.get((offset / 8) as usize)?;
+            if word & (1 << 31) != 0 { return None; }
+            Some(heap.gpu_handle(word))
+        };
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else { return None };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view { View::Shader(r, _) | View::Unordered(r, ..) => r, _ => return None };
+            let host = crate::resource::host_resource(resource as This)?;
+            let desc = unsafe { host.GetDesc() };
+            let handle = slot_handle(slot, offset)?;
+            Some((desc, handle, resource))
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Alpha => ALPHA,
+            Role::Miss => return false,
+        };
+        let Some((of, image, _)) = entry(ResourceType::Uav, at) else { return false };
+        let (seen, depth) = match role {
+            Role::Resolve => {
+                let Some((d, h, r)) = entry(ResourceType::Srv, DEPTH) else { return false };
+                crate::list::uses(list, r as This, 0x40);
+                (d, h)
+            }
+            _ => (of, image),
+        };
+        crate::ambient::after(list, role, &Views {
+            image,
+            depth,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+        })
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7401,6 +7464,13 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on(role)
+            && self.ambient(list, p, role)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
