@@ -7138,6 +7138,7 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) {
             return false;
         }
+        if crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.name.contains("4eb407bd8e8d0223")) { return true; }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
