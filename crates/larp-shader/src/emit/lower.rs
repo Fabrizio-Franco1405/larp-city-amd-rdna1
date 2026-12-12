@@ -2391,6 +2391,21 @@ pub fn host_emulate_mesh() -> bool {
     HOST_EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+thread_local! {
+    static BYPASS_BARYCENTRICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn with_barycentric_bypass<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = BYPASS_BARYCENTRICS.replace(on);
+    let r = f();
+    BYPASS_BARYCENTRICS.set(prev);
+    r
+}
+
+fn bypass_barycentrics() -> bool {
+    host_emulate_mesh() && BYPASS_BARYCENTRICS.get()
+}
+
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
@@ -4276,6 +4291,7 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if bypass_barycentrics() { return Val::I32(self.s.m.i32(0x3eaaaaab)); }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -13075,6 +13091,7 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if bypass_barycentrics() { return false; }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {

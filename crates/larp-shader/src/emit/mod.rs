@@ -123,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_emulate_mesh, host_float_bits, host_nvidia, host_uses_wave32, set_host_emulate_mesh, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_emulate_mesh, with_barycentric_bypass, host_float_bits, host_nvidia, host_uses_wave32, set_host_emulate_mesh, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MESH_ARGS, SLOT_MESH_PRIMS, SLOT_MESH_VERTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

@@ -696,9 +696,12 @@ impl HostPipeline {
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
-        }
+        larp_shader::emit::with_barycentric_bypass(!emulate_mesh, || -> Option<()> {
+            for &(s, _, quad) in &stages {
+                translation(s, quad)?;
+            }
+            Some(())
+        })?;
         let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
         // once per pipeline.
