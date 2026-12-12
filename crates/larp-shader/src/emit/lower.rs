@@ -15053,16 +15053,31 @@ impl<'a> Lower<'a> {
             let h_prims = self.s.root_uav_handle(super::shader::SLOT_MESH_PRIMS);
             let undef = self.s.m.undef(i32t);
             let three = self.s.m.i32(3);
-            let base_idx = self.s.op(
-                c_e,
+            self.s.flags |= flags::WAVE_OPS;
+            let one = self.s.m.i32(1);
+            let k0 = self.s.m.i8(0);
+            let k1 = self.s.m.i8(1);
+            let wave_tris = self.s.op(c_e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, k0, k1]);
+            let lane_tri = self.s.op(c_e, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[one, k0, k1]);
+            let is_first = self.s.m.cmp(c_e, pred::EQ, lane_tri, z);
+            let wave_indices = self.s.m.bin(c_e, Bin::Mul, wave_tris, three);
+            let at_first = self.begin_guarded(Some(is_first));
+            let c_f = self.cur;
+            let wave_base_raw = self.s.op(
+                c_f,
                 "atomicBinOp.i32",
                 Attr::NoUnwind,
                 i32t,
                 78,
-                &[h_args, z, z, undef, undef, three],
+                &[h_args, z, z, undef, undef, wave_indices],
             );
+            let wave_base_phi = self.end_guarded(at_first, &[(wave_base_raw, z)])[0];
+            let c_e2 = self.cur;
+            let wave_base = self.s.op(c_e2, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[wave_base_phi]);
+            let lane_off = self.s.m.bin(c_e2, Bin::Mul, lane_tri, three);
+            let base_idx = self.s.m.bin(c_e2, Bin::Add, wave_base, lane_off);
             let max_idx = self.s.m.i32(4_194_300);
-            let in_buf = self.s.m.cmp(c_e, pred::IULT, base_idx, max_idx);
+            let in_buf = self.s.m.cmp(c_e2, pred::IULT, base_idx, max_idx);
             let at_p = self.begin_guarded(Some(in_buf));
             let c_g = self.cur;
             let gid = self.s.op(c_g, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
