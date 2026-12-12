@@ -12,5 +12,8 @@ $env:LARP_TRAINER         = "1"
 $env:LARP_HEAP_FIRST_LANE = "1"
 $env:LARP_COMPILER_GUARD  = "1"
 $env:LARP_ALLOW_NO_RT     = "1"
+$env:LARP_SKIP_PIPELINES  = "659fe9cae59dbd88,7115e46a79c78f98"
+$env:DARNER_AMBIENT       = "0.8"
+$env:DARNER_AMBIENT_AIR   = "1.5"
 
 & $exe run $title --execute --console series-s -- -skipToIIS 2>&1 | Tee-Object -FilePath $logFile
