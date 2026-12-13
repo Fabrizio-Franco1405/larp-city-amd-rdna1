@@ -2387,6 +2387,11 @@ pub fn set_host_emulate_mesh(on: bool) {
     HOST_EMULATE_MESH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn mesh_vec4_store() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_VEC4_STORE").is_some_and(|v| v == "1"))
+}
+
 pub fn host_emulate_mesh() -> bool {
     HOST_EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -14906,6 +14911,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let mut vec4_rows: BTreeMap<u32, [Option<V>; 4]> = BTreeMap::new();
+        let use_vec4 = mesh && host_emulate_mesh() && !primitive && mesh_vec4_store();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14926,6 +14933,13 @@ impl<'a> Lower<'a> {
             el.usage |= 1 << col;
             if mesh && host_emulate_mesh() {
                 let out_row = el.row.unwrap_or(id as u32);
+                if use_vec4 && out_row < 16 {
+                    let c_idx = usize::from(el_col + col);
+                    if c_idx < 4 {
+                        vec4_rows.entry(out_row).or_insert([None; 4])[c_idx] = Some(x);
+                    }
+                    continue;
+                }
                 if !primitive && out_row < 16 {
                     let c = self.cur;
                     let i32t = self.s.t.i32;
@@ -14989,6 +15003,56 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        if !vec4_rows.is_empty() {
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let void = self.s.t.void;
+            let z = self.s.m.i32(0);
+            let h = self.s.root_uav_handle(super::shader::SLOT_MESH_VERTS);
+            let gid = self.s.op(c, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
+            let max_v = self.s.m.i32(self.s.mesh.map_or(256, |m| m.max_vertices));
+            let g_base = self.s.m.bin(c, Bin::Mul, gid, max_v);
+            let flat = self.mesh_thread();
+            let v_idx = self.s.m.bin(c, Bin::Add, g_base, flat);
+            let max_verts_buf = self.s.m.i32(262_144);
+            let in_buf = self.s.m.cmp(c, pred::IULT, v_idx, max_verts_buf);
+            let at_v = self.begin_guarded(Some(in_buf));
+            let c_g = self.cur;
+            let k8 = self.s.m.i32(8);
+            let v_off = self.s.m.bin(c_g, Bin::Shl, v_idx, k8);
+            let undef = self.s.m.undef(i32t);
+            let align = self.s.m.i32(4);
+            for (out_row, cols) in vec4_rows {
+                let mut col = 0usize;
+                while col < 4 {
+                    if cols[col].is_none() {
+                        col += 1;
+                        continue;
+                    }
+                    let mut len = 1usize;
+                    while col + len < 4 && cols[col + len].is_some() {
+                        len += 1;
+                    }
+                    let a_off = self.s.m.i32(out_row * 16 + (col as u32) * 4);
+                    let byte_off = self.s.m.bin(c_g, Bin::Add, v_off, a_off);
+                    let v0 = cols[col].unwrap_or(undef);
+                    let v1 = if len > 1 { cols[col + 1].unwrap_or(undef) } else { undef };
+                    let v2 = if len > 2 { cols[col + 2].unwrap_or(undef) } else { undef };
+                    let v3 = if len > 3 { cols[col + 3].unwrap_or(undef) } else { undef };
+                    let mask = self.s.m.i8((1u8 << len) - 1);
+                    self.s.op(
+                        c_g,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &[h, byte_off, undef, v0, v1, v2, v3, mask, align],
+                    );
+                    col += len;
+                }
+            }
+            self.end_guarded(at_v, &[]);
         }
         self.end_guarded(at, &[]);
         Ok(())
