@@ -507,6 +507,7 @@ pub(crate) struct State {
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
     mesh_emul_read: bool,
+    mesh_ib_bound: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2539,6 +2540,7 @@ impl State {
             input_copies,
             recycled_clean,
             mesh_emul_read,
+            mesh_ib_bound,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2611,6 +2613,7 @@ impl State {
         input_copies.reuse();
         *recycled_clean = false;
         *mesh_emul_read = false;
+        *mesh_ib_bound = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2872,6 +2875,7 @@ impl State {
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         self.input_index = None;
+        self.mesh_ib_bound = false;
         self.index = view.copied().unwrap_or_default();
     }
 
@@ -3094,6 +3098,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.mesh_ib_bound = false;
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -3387,6 +3392,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.mesh_ib_bound = false;
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -5342,6 +5348,42 @@ impl State {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("LARP_MESH_CS_ONLY").is_some_and(|v| v == "1"))
     }
+    fn mesh_fast_state() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_MESH_FAST_STATE").is_some_and(|v| v == "1"))
+    }
+    fn mesh_profile() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_MESH_PROFILE").is_some_and(|v| v == "1"))
+    }
+    fn mesh_prof_add(indirect: bool, cs_ns: u64, gfx_ns: u64, total_ns: u64) {
+        static DIRECT: AtomicU64 = AtomicU64::new(0);
+        static INDIRECT: AtomicU64 = AtomicU64::new(0);
+        static CS_NS: AtomicU64 = AtomicU64::new(0);
+        static GFX_NS: AtomicU64 = AtomicU64::new(0);
+        static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+        let d = if indirect {
+            INDIRECT.fetch_add(1, Ordering::Relaxed) + 1 + DIRECT.load(Ordering::Relaxed)
+        } else {
+            DIRECT.fetch_add(1, Ordering::Relaxed) + 1 + INDIRECT.load(Ordering::Relaxed)
+        };
+        CS_NS.fetch_add(cs_ns, Ordering::Relaxed);
+        GFX_NS.fetch_add(gfx_ns, Ordering::Relaxed);
+        TOTAL_NS.fetch_add(total_ns, Ordering::Relaxed);
+        if d % 10_000 == 0 {
+            let dir = DIRECT.swap(0, Ordering::Relaxed);
+            let ind = INDIRECT.swap(0, Ordering::Relaxed);
+            let n = (dir + ind).max(1) as f64;
+            let cs_us = CS_NS.swap(0, Ordering::Relaxed) as f64 / 1000.0 / n;
+            let gfx_us = GFX_NS.swap(0, Ordering::Relaxed) as f64 / 1000.0 / n;
+            let tot_us = TOTAL_NS.swap(0, Ordering::Relaxed) as f64 / 1000.0 / n;
+            let rec_us = (tot_us - cs_us - gfx_us).max(0.0);
+            tracing::info!(
+                "mesh-prof (10k draws: {dir} direct, {ind} indirect): avg/draw total={tot_us:.2}us (cs_bind={cs_us:.2}us, gfx_bind={gfx_us:.2}us, d3d_rec={rec_us:.2}us) | est CPU/4k_draws={:.2}ms",
+                tot_us * 4.0
+            );
+        }
+    }
 
     fn mesh_emul_buffers() -> Option<&'static (ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)> {
         static BUFS: std::sync::OnceLock<Option<(ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)>> = std::sync::OnceLock::new();
@@ -5402,9 +5444,13 @@ impl State {
             && let Some(em) = &p.emulated_mesh
         {
             if Self::mesh_skip_all() { return; }
+            let prof = Self::mesh_profile();
+            let t0 = prof.then(std::time::Instant::now);
+            let mut cs_ns = 0u64;
+            let mut gfx_ns = 0u64;
             let ran = if let Some((verts, prims, args, args_init)) = Self::mesh_emul_buffers()
                 && let Some(draw_sig) = host_signature(1, 20)
-                && { std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); ok }
+                && { let tc = prof.then(std::time::Instant::now); std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); if let Some(t) = tc { cs_ns = t.elapsed().as_nanos() as u64; } ok }
             {
                 let groups = x.min(1024);
                 unsafe {
@@ -5432,7 +5478,10 @@ impl State {
                     ]);
                 }
                 let p = self.quad_pipeline(p);
-                let ok = if self.bind(list, p, false) {
+                let tg = prof.then(std::time::Instant::now);
+                let bind_ok = self.bind(list, p, false);
+                if let Some(t) = tg { gfx_ns = t.elapsed().as_nanos() as u64; }
+                let ok = if bind_ok {
                     self.targets_used(list);
                     let verts_gpu = unsafe { verts.GetGPUVirtualAddress() };
                     let prims_gpu = unsafe { prims.GetGPUVirtualAddress() };
@@ -5441,13 +5490,27 @@ impl State {
                         SizeInBytes: 16 << 20,
                         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                     };
+                    let fast = Self::mesh_fast_state();
+                    let need_topo = !fast || !self.topology_set || self.topology != 4;
                     unsafe {
-                        if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); self.sent.forget(false, em_gfx.vs_verts_param); }
-                        list.list.IASetIndexBuffer(Some(&ibv));
-                        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                        if let Some(em_gfx) = &p.emulated_mesh {
+                            if fast {
+                                self.sent.set(list, false, em_gfx.vs_verts_param, Arg::Srv, verts_gpu);
+                            } else {
+                                list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu);
+                                self.sent.forget(false, em_gfx.vs_verts_param);
+                            }
+                        }
+                        if !fast || !self.mesh_ib_bound {
+                            list.list.IASetIndexBuffer(Some(&ibv));
+                            self.mesh_ib_bound = true;
+                        }
+                        if need_topo {
+                            list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                        }
                         if !Self::mesh_cs_only() { list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0); }
                     }
-                    if self.topology_set { emit_topology(list, self.topology); }
+                    if need_topo && self.topology_set { emit_topology(list, self.topology); }
                     self.input_index = None;
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -5455,6 +5518,7 @@ impl State {
                     false
                 };
                 self.mesh_emul_read = true;
+                if let Some(t) = t0 { Self::mesh_prof_add(false, cs_ns, gfx_ns, t.elapsed().as_nanos() as u64); }
                 ok
             } else {
                 false
@@ -7363,7 +7427,14 @@ impl State {
             let Some(draw_sig) = host_signature(1, 20) else {
                 return false;
             };
-            std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let cs_ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); if !cs_ok {
+            let prof = Self::mesh_profile();
+            let t0 = prof.then(std::time::Instant::now);
+            let mut cs_ns = 0u64;
+            let mut gfx_ns = 0u64;
+            let tc = prof.then(std::time::Instant::now);
+            std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let cs_ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute);
+            if let Some(t) = tc { cs_ns = t.elapsed().as_nanos() as u64; }
+            if !cs_ok {
                 return false;
             }
             unsafe {
@@ -7391,7 +7462,10 @@ impl State {
                 ]);
             }
             let p = self.quad_pipeline(p);
-            let ok = if self.bind(list, p, false) {
+            let tg = prof.then(std::time::Instant::now);
+            let bind_ok = self.bind(list, p, false);
+            if let Some(t) = tg { gfx_ns = t.elapsed().as_nanos() as u64; }
+            let ok = if bind_ok {
                 self.targets_used(list);
                 let verts_gpu = unsafe { verts.GetGPUVirtualAddress() };
                 let prims_gpu = unsafe { prims.GetGPUVirtualAddress() };
@@ -7400,13 +7474,27 @@ impl State {
                     SizeInBytes: 16 << 20,
                     Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                 };
+                let fast = Self::mesh_fast_state();
+                let need_topo = !fast || !self.topology_set || self.topology != 4;
                 unsafe {
-                    if let Some(em_gfx) = &p.emulated_mesh { list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu); self.sent.forget(false, em_gfx.vs_verts_param); }
-                    list.list.IASetIndexBuffer(Some(&ibv));
-                    list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    if let Some(em_gfx) = &p.emulated_mesh {
+                        if fast {
+                            self.sent.set(list, false, em_gfx.vs_verts_param, Arg::Srv, verts_gpu);
+                        } else {
+                            list.list.SetGraphicsRootShaderResourceView(em_gfx.vs_verts_param, verts_gpu);
+                            self.sent.forget(false, em_gfx.vs_verts_param);
+                        }
+                    }
+                    if !fast || !self.mesh_ib_bound {
+                        list.list.IASetIndexBuffer(Some(&ibv));
+                        self.mesh_ib_bound = true;
+                    }
+                    if need_topo {
+                        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    }
                     if !Self::mesh_cs_only() { list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0); }
                 }
-                if self.topology_set { emit_topology(list, self.topology); }
+                if need_topo && self.topology_set { emit_topology(list, self.topology); }
                 self.input_index = None;
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 true
@@ -7414,6 +7502,7 @@ impl State {
                 false
             };
             self.mesh_emul_read = true;
+            if let Some(t) = t0 { Self::mesh_prof_add(true, cs_ns, gfx_ns, t.elapsed().as_nanos() as u64); }
             return ok;
         }
         let ran = match kind {
