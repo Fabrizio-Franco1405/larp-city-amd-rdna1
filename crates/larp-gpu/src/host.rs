@@ -3500,6 +3500,7 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    mesh_emul_dirty: std::sync::atomic::AtomicU8,
     /// True after a buffer/global barrier was recorded on the list, so
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
@@ -3552,6 +3553,7 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    mesh_args: Mutex<Option<(ID3D12Resource, u32)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -8011,6 +8013,7 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
+                mesh_emul_dirty: std::sync::atomic::AtomicU8::new(0),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
@@ -8025,6 +8028,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -12013,6 +12017,8 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        let md = self.mesh_emul_dirty.swap(0, Ordering::Relaxed);
+        if md != 0 { crate::draw::close_mesh_emul(&self.list, (md & 2) != 0); }
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
@@ -12121,6 +12127,7 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
+        self.mesh_emul_dirty.store(0, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12129,6 +12136,9 @@ impl HostList {
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        if let Some(m) = self.mesh_args.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.1 = 0;
+        }
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -12651,6 +12661,11 @@ impl HostList {
     }
 
     /// Notes that a buffer or global barrier was recorded on this list.
+    pub(crate) fn note_mesh_emul(&self, used_global_args: bool) {
+        let bits = if used_global_args { 3u8 } else { 1u8 };
+        self.mesh_emul_dirty.fetch_or(bits, Ordering::Relaxed);
+    }
+
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
     }
@@ -13240,6 +13255,31 @@ impl HostList {
     /// clamped indirect arguments, reused across executions and resets of the
     /// list. Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
+    /// Per-list 1024-slot indirect args buffer for RDNA 1 mesh emulation.
+    /// Returns `(buffer, byte_offset, need_init, was_indirect)`.
+    pub(crate) fn mesh_args_slot(&self) -> Option<(ID3D12Resource, u64, bool, bool)> {
+        const SLOTS: u32 = 1024;
+        const STRIDE: u64 = 256;
+        let mut guard = self.mesh_args.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let buf = host()?.uav_buffer(Pool::Bind, u64::from(SLOTS) * STRIDE)?;
+            name(&buf, || "list mesh args".to_owned());
+            *guard = Some((buf, 0));
+        }
+        let (buf, next) = guard.as_mut()?;
+        if *next == 0 {
+            *next = 1;
+            Some((buf.clone(), 0, true, false))
+        } else if *next >= SLOTS {
+            *next = 1;
+            Some((buf.clone(), 0, true, true))
+        } else {
+            let slot = *next;
+            *next += 1;
+            Some((buf.clone(), u64::from(slot) * STRIDE, false, true))
+        }
+    }
+
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
@@ -19577,6 +19617,7 @@ pub(crate) mod pix_test_support {
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
+            mesh_emul_dirty: std::sync::atomic::AtomicU8::new(0),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
@@ -19591,6 +19632,7 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
+            mesh_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),

@@ -508,6 +508,7 @@ pub(crate) struct State {
     recycled_clean: bool,
     mesh_emul_read: bool,
     mesh_ib_bound: bool,
+    mesh_args_gpu: u64,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2541,6 +2542,7 @@ impl State {
             recycled_clean,
             mesh_emul_read,
             mesh_ib_bound,
+            mesh_args_gpu,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2614,6 +2616,7 @@ impl State {
         *recycled_clean = false;
         *mesh_emul_read = false;
         *mesh_ib_bound = false;
+        *mesh_args_gpu = 0;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3744,7 +3747,11 @@ impl State {
                     } else {
                         args
                     };
-                    let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                    let gpu = if slot == larp_shader::emit::SLOT_MESH_ARGS && self.mesh_args_gpu != 0 {
+                        self.mesh_args_gpu
+                    } else {
+                        unsafe { buf.GetGPUVirtualAddress() }
+                    };
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     continue;
                 }
@@ -5348,6 +5355,49 @@ impl State {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("LARP_MESH_CS_ONLY").is_some_and(|v| v == "1"))
     }
+    fn mesh_list_args() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_MESH_LIST_ARGS").is_some_and(|v| v == "1"))
+    }
+    fn mesh_args_init_256k() -> Option<&'static ID3D12Resource> {
+        static INIT: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+        INIT.get_or_init(|| {
+            let host = crate::host::host()?;
+            let mut res: Option<ID3D12Resource> = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024 * 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut res,
+                ).ok()?;
+                let res = res?;
+                let mut ptr = std::ptr::null_mut();
+                res.Map(0, None, Some(&mut ptr)).ok()?;
+                let words: [u32; 5] = [0, 1, 0, 0, 0];
+                let base = ptr.cast::<u8>();
+                for i in 0..1024usize {
+                    std::ptr::copy_nonoverlapping(words.as_ptr(), base.add(i * 256).cast::<u32>(), 5);
+                }
+                res.Unmap(0, None);
+                Some(res)
+            }
+        })
+        .as_ref()
+    }
     fn mesh_fast_state() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("LARP_MESH_FAST_STATE").is_some_and(|v| v == "1"))
@@ -5385,7 +5435,7 @@ impl State {
         }
     }
 
-    fn mesh_emul_buffers() -> Option<&'static (ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)> {
+    pub(crate) fn mesh_emul_buffers() -> Option<&'static (ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)> {
         static BUFS: std::sync::OnceLock<Option<(ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)>> = std::sync::OnceLock::new();
         BUFS.get_or_init(|| {
             let host = crate::host::host()?;
@@ -5448,33 +5498,64 @@ impl State {
             let t0 = prof.then(std::time::Instant::now);
             let mut cs_ns = 0u64;
             let mut gfx_ns = 0u64;
+            let list_args = if Self::mesh_list_args() {
+                list.mesh_args_slot().zip(Self::mesh_args_init_256k())
+            } else {
+                None
+            };
+            self.mesh_args_gpu = list_args
+                .as_ref()
+                .map_or(0, |((b, off, _, _), _)| unsafe { b.GetGPUVirtualAddress() } + *off);
             let ran = if let Some((verts, prims, args, args_init)) = Self::mesh_emul_buffers()
                 && let Some(draw_sig) = host_signature(1, 20)
                 && { let tc = prof.then(std::time::Instant::now); std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute); if let Some(t) = tc { cs_ns = t.elapsed().as_nanos() as u64; } ok }
             {
+                let (active_args, active_off) = match &list_args {
+                    Some(((b, off, _, _), _)) => (b, *off),
+                    None => (args, 0u64),
+                };
                 let groups = x.min(1024);
                 unsafe {
-                    if self.mesh_emul_read {
-                        list.list.ResourceBarrier(&[
-                            crate::host::transition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST),
-                        ]);
-                    }
-                    list.list.CopyBufferRegion(args, 0, args_init, 0, 20);
                     let (v_from, p_from) = if self.mesh_emul_read {
                         (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER)
                     } else {
                         (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON)
                     };
-                    list.list.ResourceBarrier(&[
-                        crate::host::transition(args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                        crate::host::transition(verts, v_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                        crate::host::transition(prims, p_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    ]);
+                    if let Some(((b, _, need_init, was_ind), init256)) = &list_args {
+                        let a_from = if *need_init {
+                            if *was_ind {
+                                list.list.ResourceBarrier(&[
+                                    crate::host::transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                                ]);
+                            }
+                            list.list.CopyBufferRegion(b, 0, *init256, 0, 1024 * 256);
+                            D3D12_RESOURCE_STATE_COPY_DEST
+                        } else {
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                        };
+                        list.list.ResourceBarrier(&[
+                            crate::host::transition(b, a_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                            crate::host::transition(verts, v_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                            crate::host::transition(prims, p_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        ]);
+                    } else {
+                        if self.mesh_emul_read {
+                            list.list.ResourceBarrier(&[
+                                crate::host::transition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                            ]);
+                        }
+                        list.list.CopyBufferRegion(args, 0, args_init, 0, 20);
+                        list.list.ResourceBarrier(&[
+                            crate::host::transition(args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                            crate::host::transition(verts, v_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                            crate::host::transition(prims, p_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        ]);
+                    }
                     list.list.Dispatch(groups, 1, 1);
                     list.list.ResourceBarrier(&[
                         crate::host::transition(verts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                         crate::host::transition(prims, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
-                        crate::host::transition(args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                        crate::host::transition(active_args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
                     ]);
                 }
                 let p = self.quad_pipeline(p);
@@ -5508,7 +5589,7 @@ impl State {
                         if need_topo {
                             list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                         }
-                        if !Self::mesh_cs_only() { list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0); }
+                        if !Self::mesh_cs_only() { list.list.ExecuteIndirect(&draw_sig, 1, active_args, active_off, None, 0); }
                     }
                     if need_topo && self.topology_set { emit_topology(list, self.topology); }
                     self.input_index = None;
@@ -5517,7 +5598,7 @@ impl State {
                 } else {
                     false
                 };
-                self.mesh_emul_read = true;
+                self.mesh_emul_read = true; list.note_mesh_emul(list_args.is_none());
                 if let Some(t) = t0 { Self::mesh_prof_add(false, cs_ns, gfx_ns, t.elapsed().as_nanos() as u64); }
                 ok
             } else {
@@ -7431,34 +7512,66 @@ impl State {
             let t0 = prof.then(std::time::Instant::now);
             let mut cs_ns = 0u64;
             let mut gfx_ns = 0u64;
+            let list_args = if Self::mesh_list_args() {
+                list.mesh_args_slot().zip(Self::mesh_args_init_256k())
+            } else {
+                None
+            };
+            self.mesh_args_gpu = list_args
+                .as_ref()
+                .map_or(0, |((b, off, _, _), _)| unsafe { b.GetGPUVirtualAddress() } + *off);
             let tc = prof.then(std::time::Instant::now);
             std::mem::swap(&mut self.graphics, &mut self.compute); self.table_slots.swap(0, 1); let cs_ok = self.bind(list, &em.cs_pipeline, true); self.table_slots.swap(0, 1); std::mem::swap(&mut self.graphics, &mut self.compute);
             if let Some(t) = tc { cs_ns = t.elapsed().as_nanos() as u64; }
             if !cs_ok {
+                self.mesh_args_gpu = 0;
                 return false;
             }
+            let (active_args, active_off) = match &list_args {
+                Some(((b, off, _, _), _)) => (b, *off),
+                None => (args, 0u64),
+            };
             unsafe {
-                if self.mesh_emul_read {
-                    list.list.ResourceBarrier(&[
-                        crate::host::transition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST),
-                    ]);
-                }
-                list.list.CopyBufferRegion(args, 0, args_init, 0, 20);
                 let (v_from, p_from) = if self.mesh_emul_read {
                     (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER)
                 } else {
                     (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON)
                 };
-                list.list.ResourceBarrier(&[
-                    crate::host::transition(args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    crate::host::transition(verts, v_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    crate::host::transition(prims, p_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                ]);
+                if let Some(((b, _, need_init, was_ind), init256)) = &list_args {
+                    let a_from = if *need_init {
+                        if *was_ind {
+                            list.list.ResourceBarrier(&[
+                                crate::host::transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                            ]);
+                        }
+                        list.list.CopyBufferRegion(b, 0, *init256, 0, 1024 * 256);
+                        D3D12_RESOURCE_STATE_COPY_DEST
+                    } else {
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                    };
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(b, a_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(verts, v_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(prims, p_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    ]);
+                } else {
+                    if self.mesh_emul_read {
+                        list.list.ResourceBarrier(&[
+                            crate::host::transition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                    }
+                    list.list.CopyBufferRegion(args, 0, args_init, 0, 20);
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(verts, v_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(prims, p_from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    ]);
+                }
                 list.list.ExecuteIndirect(&signature, max, &bounded, at, counter.as_ref().map(|(s, _)| &s.buffer), counter.as_ref().map_or(0, |(s, at)| s.offset(*at)));
                 list.list.ResourceBarrier(&[
                     crate::host::transition(verts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     crate::host::transition(prims, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
-                    crate::host::transition(args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    crate::host::transition(active_args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
                 ]);
             }
             let p = self.quad_pipeline(p);
@@ -7492,7 +7605,7 @@ impl State {
                     if need_topo {
                         list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                     }
-                    if !Self::mesh_cs_only() { list.list.ExecuteIndirect(&draw_sig, 1, args, 0, None, 0); }
+                    if !Self::mesh_cs_only() { list.list.ExecuteIndirect(&draw_sig, 1, active_args, active_off, None, 0); }
                 }
                 if need_topo && self.topology_set { emit_topology(list, self.topology); }
                 self.input_index = None;
@@ -7501,7 +7614,7 @@ impl State {
             } else {
                 false
             };
-            self.mesh_emul_read = true;
+            self.mesh_emul_read = true; list.note_mesh_emul(list_args.is_none());
             if let Some(t) = t0 { Self::mesh_prof_add(true, cs_ns, gfx_ns, t.elapsed().as_nanos() as u64); }
             return ok;
         }
@@ -8990,5 +9103,27 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+/// Restores global mesh-emulation buffers to COMMON at the end of a command list
+/// so subsequent lists in the same ExecuteCommandLists batch see valid initial states.
+pub(crate) fn close_mesh_emul(list: &ID3D12GraphicsCommandList, reset_global_args: bool) {
+    let Some((verts, prims, args, _)) = State::mesh_emul_buffers() else {
+        return;
+    };
+    unsafe {
+        if reset_global_args {
+            list.ResourceBarrier(&[
+                crate::host::transition(verts, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                crate::host::transition(prims, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COMMON),
+                crate::host::transition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        } else {
+            list.ResourceBarrier(&[
+                crate::host::transition(verts, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                crate::host::transition(prims, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
     }
 }
